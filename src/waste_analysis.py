@@ -1,4 +1,4 @@
-"""Create Dutch SVG graphs from the master workbook.
+"""Create transparent Dutch PNG graphs from the master workbook.
 
 Run `python src/waste_analysis.py`. Each event gets its own results folder;
 `results/combined` contains totals across all events.
@@ -6,7 +6,7 @@ Run `python src/waste_analysis.py`. Each event gets its own results folder;
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from html import escape
 from math import cos, pi, sin
@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 
 import openpyxl
+import resvg_py
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,9 +22,10 @@ WORKBOOK = ROOT / "data" / "waste_scans_master.xlsx"
 RESULTS = ROOT / "results"
 STREAMS = ("GFT", "PD", "Paper", "Residual")
 MATERIALS = ("GFT", "PD", "Papier", "Rest", "Wegwerp", "Metaal")
-CORPORATE = ("#479456", "#E9BE32", "#7299CA", "#0A3A40", "#CC76A0", "#B8BCBA")
-STREAM_COLORS = ("#479456", "#E9BE32", "#7299CA", "#CC76A0")
-BACKGROUND, INK, MUTED = "#F0EEE8", "#0A3A40", "#586B6D"
+CORPORATE = ("#408F4D", "#E4B839", "#729AD2", "#0C3338", "#D277A3", "#E89A41")
+STREAM_COLORS = ("#408F4D", "#E4B839", "#729AD2", "#0C3338")
+INK, MUTED = "#0C3338", "#586B6D"
+PNG_SCALE = 2
 CAPACITY_L = {"s": 30, "m": 70, "medium zwart": 70, "l": 140, "l+": 140,
               "large+": 140, "xl": 350, "xl= 350l": 350}
 MONTHS = ("januari", "februari", "maart", "april", "mei", "juni", "juli",
@@ -128,14 +130,14 @@ def slug(name: str) -> str:
 
 def base(width: int, height: int, title: str, date_text: str) -> list[str]:
     return [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
-            f'<rect width="{width}" height="{height}" fill="{BACKGROUND}"/>',
             f'<text x="55" y="67" font-family="Arial" font-size="38" fill="{INK}">{escape(title)}</text>',
             f'<text x="57" y="110" font-family="Arial" font-size="23" fill="{MUTED}">{escape(date_text)}</text>']
 
 
 def finish(folder: Path, filename: str, svg: list[str]) -> None:
     svg.append("</svg>")
-    (folder / filename).write_text("\n".join(svg), encoding="utf-8")
+    png = resvg_py.svg_to_bytes(svg_string="\n".join(svg), zoom=PNG_SCALE)
+    (folder / filename).write_bytes(png)
 
 
 def legend(svg: list[str], names: tuple[str, ...], colors: tuple[str, ...], y: int, width: int,
@@ -184,6 +186,69 @@ def horizontal_stacks(folder: Path, filename: str, title: str, dates: str,
     finish(folder, filename, svg)
 
 
+def vertical_stream_composition(folder: Path, filename: str, title: str, dates: str,
+                                records: list[Measurement], use_volume: bool) -> None:
+    """One stacked material bar per collected stream at each location."""
+    data = defaultdict(lambda: [0.0] * len(MATERIALS))
+    for record in records:
+        if use_volume:
+            if record.volume_l is None:
+                continue
+            # Volume is known only for the collected bag, not its materials.
+            parts = [0.0] * len(MATERIALS)
+            parts[STREAMS.index(record.stream)] = record.volume_l
+        else:
+            parts = record.parts_kg
+        values = data[(record.building, record.stream)]
+        for i, value in enumerate(parts):
+            values[i] += value
+    if not data:
+        return
+    locations = sorted({location for location, _ in data})
+    streams = [stream for stream in STREAMS if any(key[1] == stream for key in data)]
+    width = max(1700, 250 + len(locations) * max(155, 50 * len(streams)))
+    height, left, right, top, bottom = 1020, 125, 105, 170, 700
+    plot_width = width - left - right
+    group_width = plot_width / len(locations)
+    bar_width = min(44, group_width / (len(streams) * 1.5))
+    bar_gap = min(13, bar_width * .3)
+    group_bars_width = len(streams) * bar_width + (len(streams) - 1) * bar_gap
+    maximum = max(sum(values) for values in data.values()) * 1.07
+    active = [i for i in range(len(MATERIALS)) if any(values[i] > 0 for values in data.values())]
+    svg = base(width, height, title, dates)
+    for tick in range(6):
+        y = bottom - (bottom - top) * tick / 5
+        svg += [f'<line x1="{left}" y1="{y:.1f}" x2="{width-right}" y2="{y:.1f}" stroke="#D1D4D0"/>',
+                f'<text x="{left-15}" y="{y+7:.1f}" text-anchor="end" font-family="Arial" font-size="20" fill="{MUTED}">{maximum*tick/5:.1f}</text>']
+    for location_index, location in enumerate(locations):
+        group_center = left + (location_index + .5) * group_width
+        for stream_index, stream in enumerate(streams):
+            values = data.get((location, stream))
+            if values is None:
+                continue
+            x = group_center - group_bars_width / 2 + stream_index * (bar_width + bar_gap)
+            y = bottom
+            for material_index in stack_indices(stream):
+                value = values[material_index]
+                color = CORPORATE[material_index]
+                segment_height = value / maximum * (bottom - top)
+                if segment_height > 0:
+                    y -= segment_height
+                    svg.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_width:.1f}" height="{segment_height:.1f}" fill="{color}"/>')
+            if len(streams) > 1:
+                stream_label = "Papier" if stream == "Paper" else "Restafval" if stream == "Residual" else stream
+                center = x + bar_width / 2
+                svg.append(f'<text x="{center:.1f}" y="{bottom+15}" transform="rotate(90 {center:.1f} {bottom+15})" font-family="Arial" font-size="17" fill="{INK}">{stream_label}</text>')
+        if location_index:
+            boundary = left + location_index * group_width
+            svg.append(f'<line x1="{boundary:.1f}" y1="{bottom+16}" x2="{boundary:.1f}" y2="{bottom+142}" stroke="#BFC7C5"/>')
+        svg.append(f'<text x="{group_center:.1f}" y="{bottom+152}" text-anchor="middle" font-family="Arial" font-size="20" fill="{INK}">{escape(location)}</text>')
+    svg.append(f'<text x="{left}" y="{top-22}" font-family="Arial" font-size="21" fill="{INK}">{"L" if use_volume else "kg"}</text>')
+    names = ("GFT", "PD", "Papier", "Restafval") if use_volume else MATERIALS
+    legend(svg, tuple(names[i] for i in active), tuple(CORPORATE[i] for i in active), height-32, width)
+    finish(folder, filename, svg)
+
+
 def pie(folder: Path, filename: str, title: str, dates: str,
         names: tuple[str, ...], values: tuple[float, ...], colors: tuple[str, ...]) -> None:
     total = sum(values)
@@ -203,7 +268,7 @@ def pie(folder: Path, filename: str, title: str, dates: str,
         x1, y1 = cx + radius * cos(angle), cy + radius * sin(angle)
         x2, y2 = cx + radius * cos(end), cy + radius * sin(end)
         large = 1 if turn > pi else 0
-        svg.append(f'<path d="M {cx} {cy} L {x1:.2f} {y1:.2f} A {radius} {radius} 0 {large} 1 {x2:.2f} {y2:.2f} Z" fill="{color}" stroke="{BACKGROUND}" stroke-width="4"/>')
+        svg.append(f'<path d="M {cx} {cy} L {x1:.2f} {y1:.2f} A {radius} {radius} 0 {large} 1 {x2:.2f} {y2:.2f} Z" fill="{color}"/>')
         angle = end
     for i, (name, value, color) in enumerate(zip(names, values, colors)):
         y = 260 + i * 82
@@ -218,14 +283,14 @@ def gft_contamination(folder: Path, dates: str, group: str,
     rows = sorted(rows, key=lambda x: -x[1][0])
     if not rows or max(x[1][0] for x in rows) <= 0:
         return
-    horizontal_stacks(folder, f"restafval_{slug(GROUPS.get(group, group))}_gft_kg.svg",
+    horizontal_stacks(folder, f"restafval_{slug(GROUPS.get(group, group))}_gft_kg.png",
                       f"GFT in restafval: {GROUPS.get(group,group.lower())}", dates,
                       [(label, (parts[0],)) for label, parts in rows], ("GFT",), (CORPORATE[0],))
     percentages = sorted(
         ((label, (parts[0] / total_by_location[label] * 100,)) for label, parts in rows),
         key=lambda x: -x[1][0],
     )
-    horizontal_stacks(folder, f"restafval_{slug(GROUPS.get(group, group))}_gft_procent.svg",
+    horizontal_stacks(folder, f"restafval_{slug(GROUPS.get(group, group))}_gft_procent.png",
                       f"Aandeel GFT in restafval: {GROUPS.get(group,group.lower())}", dates,
                       percentages, ("GFT-aandeel",), (CORPORATE[0],), "%")
 
@@ -244,6 +309,13 @@ def matching_parts(stream: str, paper_in_rest: bool = False) -> tuple[int, ...]:
     if stream == "Residual":
         return (2, 3, 4, 5) if paper_in_rest else (3, 4, 5)
     return (STREAMS.index(stream),)
+
+
+def stack_indices(stream: str, paper_in_rest: bool = False) -> tuple[int, ...]:
+    """Draw the material matching the bin first, so it starts at the bottom."""
+    target = 2 if paper_in_rest else STREAMS.index(stream)
+    available = range(5 if paper_in_rest else len(MATERIALS))
+    return (target,) + tuple(i for i in available if i != target)
 
 
 def paired_bars(folder: Path, filename: str, title: str, dates: str,
@@ -276,7 +348,9 @@ def paired_bars(folder: Path, filename: str, title: str, dates: str,
         svg.append(f'<rect x="{center-gap/2-bar_w:.1f}" y="{bottom-total_h:.1f}" width="{bar_w:.1f}" height="{total_h:.1f}" fill="{STREAM_COLORS[STREAMS.index(stream)]}"/>')
         displayed = (parts[0], parts[1], parts[2]+parts[3], parts[4], parts[5]) if paper_in_rest else parts
         y = bottom
-        for value, color in zip(displayed, colors):
+        for material_index in stack_indices(stream, paper_in_rest):
+            value = displayed[material_index]
+            color = colors[material_index]
             h = value / maximum * (bottom - top)
             if h > 0:
                 y -= h
@@ -290,7 +364,8 @@ def paired_bars(folder: Path, filename: str, title: str, dates: str,
     for x, y in points:
         svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="6" fill="{INK}"/>')
     svg.append(f'<text x="{left}" y="{height-210}" font-family="Arial" font-size="20" fill="{MUTED}">kg</text>')
-    legend(svg, names, colors, height-100, width)
+    order = stack_indices(stream, paper_in_rest)
+    legend(svg, tuple(names[i] for i in order), tuple(colors[i] for i in order), height-100, width)
     svg += [f'<rect x="55" y="{height-63}" width="21" height="21" fill="{STREAM_COLORS[STREAMS.index(stream)]}"/>',
             f'<text x="85" y="{height-45}" font-family="Arial" font-size="22" fill="{INK}">Totaal in bak</text>',
             f'<line x1="350" y1="{height-52}" x2="380" y2="{height-52}" stroke="{INK}" stroke-width="5"/>',
@@ -311,7 +386,7 @@ def purity_extremes(folder: Path, prefix: str, dates: str, stream: str,
         values = (parts[0], parts[1], parts[2]+parts[3], parts[4], parts[5]) if paper_in_rest else parts
         names = ("GFT", "PD", "Rest", "Wegwerp", "Metaal") if paper_in_rest else MATERIALS
         colors = (CORPORATE[0], CORPORATE[1], CORPORATE[3], CORPORATE[4], CORPORATE[5]) if paper_in_rest else CORPORATE
-        pie(folder, f"{prefix}_{word}_zuiverheid.svg", f"{name}: {word} zuiverheid", dates,
+        pie(folder, f"{prefix}_{word}_zuiverheid.png", f"{name}: {word} zuiverheid", dates,
             names, values, colors)
 
 
@@ -349,29 +424,22 @@ def mass_purity_scatter(folder: Path, filename: str, dates: str, stream: str,
     finish(folder, filename, svg)
 
 
-def render_scope(folder: Path, dates: str, records: list[Measurement]) -> int:
+def render_scope(folder: Path, dates: str, records: list[Measurement],
+                 paper_in_rest: bool = False) -> int:
     folder.mkdir(parents=True, exist_ok=True)
-    for old in folder.glob("*.svg"):
+    for old in list(folder.glob("*.svg")) + list(folder.glob("*.png")):
         old.unlink()
+    if paper_in_rest:
+        dates += " | papier bij rest"
     present = [stream for stream in ("GFT", "Paper", "PD", "Residual")
                if any(r.stream == stream for r in records)]
     environments = [name for name in ("Employees", "Students", "Restaurant") if any(r.environment == name for r in records)]
     environments += sorted({r.environment for r in records} - set(environments))
-    def stream_totals(filename: str, title: str, use_volume: bool) -> None:
-        data = defaultdict(lambda: [0.0] * 4)
-        for r in records:
-            value = r.volume_l if use_volume else r.total_kg
-            if value is not None:
-                data[r.building][STREAMS.index(r.stream)] += value
-        rows = [(label, tuple(values)) for label, values in sorted(data.items())]
-        if rows:
-            horizontal_stacks(folder, filename, title, dates, rows,
-                              ("GFT", "PD", "Papier", "Restafval"), STREAM_COLORS,
-                              "L" if use_volume else "kg")
-
     # Overview: volume, weight, then contamination by material.
-    stream_totals("totaal_volume_per_locatie.svg", "Totaal volume per locatie en afvalstroom", True)
-    stream_totals("totaal_gewicht_per_locatie.svg", "Totaal gewicht per locatie en afvalstroom", False)
+    vertical_stream_composition(folder, "totaal_volume_per_locatie.png",
+                                "Totaal volume per locatie en afvalstroom", dates, records, True)
+    vertical_stream_composition(folder, "totaal_gewicht_per_locatie.png",
+                                "Totaal gewicht per locatie en afvalstroom", dates, records, False)
     contamination = []
     for stream in present:
         subset = [r for r in records if r.stream == stream]
@@ -379,9 +447,12 @@ def render_scope(folder: Path, dates: str, records: list[Measurement]) -> int:
         accepted = matching_parts(stream)
         parts = tuple(sum(r.parts_kg[i] for r in subset) / total * 100 if i not in accepted else 0 for i in range(6))
         contamination.append((("Restafval" if stream == "Residual" else "Papier" if stream == "Paper" else stream), parts))
-    horizontal_stacks(folder, "totaal_vervuiling_per_categorie.svg",
+    material_indices = (0, 1, 3, 4, 5) if paper_in_rest else tuple(range(len(MATERIALS)))
+    horizontal_stacks(folder, "totaal_vervuiling_per_categorie.png",
                       "Vervuiling per afvalstroom en categorie (%)", dates,
-                      contamination, MATERIALS, CORPORATE, "%")
+                      [(name, tuple(parts[i] for i in material_indices)) for name, parts in contamination],
+                      tuple(MATERIALS[i] for i in material_indices),
+                      tuple(CORPORATE[i] for i in material_indices), "%")
 
     # Tissue analysis is omitted: the workbook has no tissue stream or tissue material column.
     gft_elsewhere = [r for r in records if r.stream != "GFT" and r.parts_kg[0] > 0]
@@ -391,7 +462,7 @@ def render_scope(folder: Path, dates: str, records: list[Measurement]) -> int:
         values = tuple(sum(r.parts_kg[0] for r in gft_elsewhere if r.stream == stream) for stream in sources)
         names = tuple("Restafval" if s == "Residual" else "Papier" if s == "Paper" else s for s in sources)
         colors = tuple(STREAM_COLORS[STREAMS.index(s)] for s in sources)
-        pie(folder, "gft_vervuiling_in_andere_stromen.svg", "GFT in andere afvalstromen", dates,
+        pie(folder, "gft_vervuiling_in_andere_stromen.png", "GFT in andere afvalstromen", dates,
             names, values, colors)
 
     # Each available stream follows the same environment and location workflow.
@@ -399,6 +470,12 @@ def render_scope(folder: Path, dates: str, records: list[Measurement]) -> int:
         stream_records = [r for r in records if r.stream == stream]
         label = "Restafval" if stream == "Residual" else "Papier" if stream == "Paper" else stream
         prefix = slug(label)
+        total_parts = tuple(sum(r.parts_kg[i] for r in stream_records) for i in range(len(MATERIALS)))
+        pie(folder, f"{prefix}_totaal_samenstelling.png",
+            f"Totale samenstelling van {label.lower()}", dates,
+            tuple(MATERIALS[i] for i in material_indices),
+            tuple(total_parts[i] for i in material_indices),
+            tuple(CORPORATE[i] for i in material_indices))
         for environment in environments:
             subset = [r for r in stream_records if r.environment == environment]
             if not subset:
@@ -406,19 +483,20 @@ def render_scope(folder: Path, dates: str, records: list[Measurement]) -> int:
             env_label = GROUPS.get(environment, environment.lower())
             base_name = f"{prefix}_{slug(env_label)}"
             rows = location_rows(subset)
-            paired_bars(folder, f"{base_name}_gewicht_en_samenstelling.svg",
-                        f"{label}: {env_label} per locatie", dates, rows, stream)
-            purity_extremes(folder, base_name, dates, stream, rows)
+            paired_bars(folder, f"{base_name}_gewicht_en_samenstelling.png",
+                        f"{label}: {env_label} per locatie", dates, rows, stream, paper_in_rest)
+            purity_extremes(folder, base_name, dates, stream, rows, paper_in_rest)
             if stream == "Residual":
-                paired_bars(folder, f"{base_name}_papier_bij_rest.svg",
-                            f"{label}: {env_label}, papier bij rest", dates, rows, stream, True)
+                if not paper_in_rest and len(present) > 1:
+                    paired_bars(folder, f"{base_name}_papier_bij_rest.png",
+                                f"{label}: {env_label}, papier bij rest", dates, rows, stream, True)
                 gft_rows = [(name, parts) for name, _, parts in rows]
                 totals = {name: total for name, total, _ in rows}
                 gft_contamination(folder, dates, environment, gft_rows, totals)
         if len(location_rows(stream_records)) >= 3:
-            mass_purity_scatter(folder, f"{prefix}_gewicht_en_zuiverheid.svg", dates,
+            mass_purity_scatter(folder, f"{prefix}_gewicht_en_zuiverheid.png", dates,
                                 stream, location_rows(stream_records))
-    return len(list(folder.glob("*.svg")))
+    return len(list(folder.glob("*.png")))
 
 
 def main() -> None:
@@ -431,6 +509,19 @@ def main() -> None:
         if subset:
             folder = RESULTS / slug(event.name)
             folders.append((folder, render_scope(folder,date_label([event]),subset)))
+            variant = folder / "papier_bij_rest"
+            if {r.stream for r in subset} == {"Residual"}:
+                merged = []
+                for record in subset:
+                    parts = record.parts_kg
+                    merged.append(replace(record, parts_kg=(parts[0], parts[1], 0.0,
+                                                            parts[2] + parts[3], parts[4], parts[5])))
+                folders.append((variant, render_scope(variant, date_label([event]), merged, True)))
+            elif variant.exists():
+                for old in list(variant.glob("*.svg")) + list(variant.glob("*.png")):
+                    old.unlink()
+                if not any(variant.iterdir()):
+                    variant.rmdir()
     folders.append((RESULTS / "combined", render_scope(RESULTS / "combined",date_label(events),records)))
     print("Created " + ", ".join(f"{n} graphs in {folder}" for folder,n in folders))
 
